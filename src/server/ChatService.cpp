@@ -1,0 +1,653 @@
+#include "chatservice.hpp"
+#include "public.hpp"
+#include "password.h"
+#include <muduo/base/Logging.h>
+#include <vector>
+#include <fstream>
+#include <ctime>
+#include <unordered_set>
+using namespace std;
+
+// 追加 CRLF 分隔符后发送, 与客户端 findCRLF() 协议匹配
+static inline void sendMsg(const TcpConnectionPtr &conn, const string &msg)
+{
+    conn->send(msg + "\r\n");
+}
+
+// 获取单例对象的接口函数
+ChatService *ChatService::instance()
+{
+    static ChatService service;
+    return &service;
+}
+
+ChatService::ChatService()
+{
+    // 注册消息id和对应的业务处理方法
+    // 绑定器 相当于lambda表达式，绑定成员函数和占位符
+    msgHandlerMap_[LOGIN_MSG] = std::bind(&ChatService::login, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3);
+    msgHandlerMap_[REG_MSG] = std::bind(&ChatService::reg, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3);
+    msgHandlerMap_[ONE_CHAT_MSG] = std::bind(&ChatService::onChat, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3);
+    msgHandlerMap_[ADD_FRIEND_MSG] = std::bind(&ChatService::addFriend, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3);
+    msgHandlerMap_[CREATE_GROUP_MSG] = std::bind(&ChatService::createGroup, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3);
+    msgHandlerMap_[ADD_GROUP_MSG] = std::bind(&ChatService::addGroup, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3);
+    msgHandlerMap_[GROUP_CHAT_MSG] = std::bind(&ChatService::groupChat, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3);
+    msgHandlerMap_[LOGINOUT_MSG] = std::bind(&ChatService::loginout, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3);
+    msgHandlerMap_[PING_MSG] = std::bind(&ChatService::ping, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3);
+    msgHandlerMap_[QUERY_CHAT_HISTORY_MSG] = std::bind(&ChatService::queryChatHistory, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3);
+    msgHandlerMap_[FRIEND_REQUEST_MSG] = std::bind(&ChatService::friendRequest, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3);
+    msgHandlerMap_[QUERY_FRIEND_REQUEST_MSG] = std::bind(&ChatService::queryFriendRequest, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3);
+    msgHandlerMap_[HANDLE_FRIEND_REQUEST_MSG] = std::bind(&ChatService::handleFriendRequest, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3);
+
+    // 初始化 Redis 连接
+    {
+        string paths[] = {
+            CONFIG_FILE,
+            CONFIG_FILE_ALT,
+        };
+        ifstream ifs;
+        for (auto &p : paths)
+        {
+            ifs.open(p);
+            if (ifs.is_open()) break;
+        }
+        json configJs;
+        if (ifs.is_open())
+        {
+            try { ifs >> configJs; } catch (...) {}
+        }
+
+        string redisIp = configJs.value("redis_ip", "127.0.0.1");
+        int redisPort = configJs.value("redis_port", 6379);
+        string redisPwd = configJs.value("redis_password", "");
+
+        if (redisClient_.connect(redisIp, redisPort, redisPwd))
+        {
+            redisClient_.setSubCallback([this](const string &channel, const string &message) {
+                // Redis 订阅回调 (子线程)
+                json js;
+                try { js = json::parse(message); } catch (...) { return; }
+                string type = js["type"].get<string>();
+                if (type == "chat")
+                {
+                    crossServerChat(js["original"]);
+                }
+                else if (type == "group_chat")
+                {
+                    crossServerGroupChat(js["original"]);
+                }
+            });
+            redisClient_.subscribe("chat_msg");
+            LOG_INFO << "Redis client initialized";
+        }
+    }
+}
+
+MsgHandler ChatService::getHandler(int msgid)
+{
+    auto it = msgHandlerMap_.find(msgid);
+    if (it == msgHandlerMap_.end())
+    {
+        LOG_ERROR << "msgid " << msgid << " is not exist";
+        return nullptr;
+    }
+    return it->second;
+}
+
+// 处理登录
+void ChatService::login(const TcpConnectionPtr &conn, json &js, Timestamp time)
+{
+    int id = js["id"].get<int>();
+    string password = js["password"];
+
+    auto userOpt = userDao_.query(id);
+
+    if (userOpt && userOpt->getPassword() == hashPassword(password))
+    {
+        if (userOpt->getState() == "online")
+        {
+            // 用户已经在线，不能重复登录
+            json response;
+            response["msgid"] = LOGIN_MSG_ACK;
+            response["errno"] = 2;
+            response["errmsg"] = "该用户已经登录 请重新输入账号";
+            sendMsg(conn, response.dump());
+        }
+        else
+        {
+            // 登录成功，记录用户的连接信息
+            {
+                lock_guard<mutex> lock(connMutex_);
+                userConnMap_[id] = conn;
+            }
+
+            // 更新用户状态为在线
+            userOpt->setState("online");
+            userDao_.updateState(*userOpt);
+
+            // 同步在线状态到 Redis (TTL 90s, 心跳每30s续期)
+            string key = "user_state:" + to_string(id);
+            redisClient_.set(key, "online", 90);
+            key = "user_server:" + to_string(id);
+            redisClient_.set(key, redisClient_.getServerId(), 90);
+
+            json response;
+            response["msgid"] = LOGIN_MSG_ACK;
+            response["errno"] = 0;
+            response["id"] = userOpt->getId();
+            response["name"] = userOpt->getName();
+
+            // 查询离线消息
+            vector<string> offlineMsgVec = offlineMsgDao_.query(id);
+            if (!offlineMsgVec.empty())
+            {
+                response["offlinemsg"] = offlineMsgVec;
+                offlineMsgDao_.remove(id);
+            }
+
+            // 查询好友信息
+            vector<User> vec = friendDao_.query(id);
+            if (!vec.empty())
+            {
+                vector<string> vec2;
+                for (auto &user : vec)
+                {
+                    json js;
+                    js["id"] = user.getId();
+                    js["name"] = user.getName();
+                    js["state"] = user.getState();
+                    vec2.push_back(js.dump());
+                }
+                response["friends"] = vec2;
+            }
+
+            // 查询未读消息 (表可能不存在, 保护一下)
+            try {
+                auto unreadList = unreadMsgDao_.queryAll(id);
+                if (!unreadList.empty())
+                {
+                    json unreadArr = json::array();
+                    for (auto &[sid, cnt] : unreadList)
+                    {
+                        json item;
+                        item["sessionid"] = sid;
+                        item["count"] = cnt;
+                        unreadArr.push_back(item);
+                    }
+                    response["unreadmsgs"] = unreadArr;
+                }
+            } catch (...) {}
+
+            // 查询待处理的好友申请数量
+            try {
+                int frCount = friendRequestDao_.queryPendingCount(id);
+                if (frCount > 0)
+                    response["friendrequests"] = frCount;
+            } catch (...) {}
+
+            string resp = response.dump();
+            sendMsg(conn, resp);
+        }
+    }
+    else
+    {
+        // 登录失败
+        json response;
+        response["msgid"] = LOGIN_MSG_ACK;
+        response["errno"] = 1;
+        if (userOpt) {
+            response["id"] = userOpt->getId();
+            response["name"] = userOpt->getName();
+        }
+        sendMsg(conn, response.dump());
+    }
+}
+
+// 处理注册
+void ChatService::reg(const TcpConnectionPtr &conn, json &js, Timestamp time)
+{
+    string name = js["name"];
+    string password = js["password"];
+
+    User user;
+    user.setName(name);
+    user.setPassword(password);
+
+    // insert内部会做密码加密+数据库插入
+    bool state = userDao_.insert(user);
+    if (state)
+    {
+        // 注册成功
+        json response;
+        response["msgid"] = REG_MSG_ACK;
+        response["errno"] = 0;
+        response["id"] = user.getId();
+        sendMsg(conn, response.dump());
+    }
+    else
+    {
+        // 注册失败
+        json response;
+        response["msgid"] = REG_MSG_ACK;
+        response["errno"] = 1;
+        sendMsg(conn, response.dump());
+    }
+}
+
+// 异常退出处理
+void ChatService::clientCloseException(const TcpConnectionPtr &conn)
+{
+    int closeUserId = -1;
+    {
+        lock_guard<mutex> lock(connMutex_);
+        for (auto it = userConnMap_.begin(); it != userConnMap_.end(); ++it)
+        {
+            if (it->second == conn)
+            {
+                closeUserId = it->first;
+                // 删除连接信息
+                userConnMap_.erase(it);
+                break;
+            }
+        }
+    }
+    // 锁外清理状态
+    if (closeUserId != -1)
+    {
+        auto userOpt = userDao_.query(closeUserId);
+        if (userOpt)
+        {
+            userOpt->setState("offline");
+            userDao_.updateState(*userOpt);
+        }
+        redisClient_.del("user_state:" + to_string(closeUserId));
+        redisClient_.del("user_server:" + to_string(closeUserId));
+        {
+            lock_guard<mutex> hlock(heartMutex_);
+            userHeartBeat_.erase(closeUserId);
+        }
+    }
+}
+
+// 处理心跳
+void ChatService::ping(const TcpConnectionPtr &conn, json &js, Timestamp time)
+{
+    int id = js["id"].get<int>();
+    {
+        lock_guard<mutex> lock(heartMutex_);
+        userHeartBeat_[id] = ::time(nullptr);
+    }
+    // 续期 Redis 在线状态 key (防止 TTL 过期导致跨服消息丢失)
+    redisClient_.set("user_state:" + to_string(id), "online", 90);
+    redisClient_.set("user_server:" + to_string(id), redisClient_.getServerId(), 90);
+}
+
+// 扫描心跳超时连接
+void ChatService::checkHeartbeat()
+{
+    time_t now = ::time(nullptr);
+    vector<pair<int, TcpConnectionPtr>> staleConns;
+    {
+        lock_guard<mutex> lock(connMutex_);
+        lock_guard<mutex> hlock(heartMutex_);
+        for (auto &[id, conn] : userConnMap_)
+        {
+            auto hb = userHeartBeat_.find(id);
+            if (hb != userHeartBeat_.end() && (now - hb->second) > HEARTBEAT_TIMEOUT)
+            {
+                staleConns.emplace_back(id, conn);
+            }
+        }
+    }
+    // 锁外执行清理, 避免 forceClose 触发 clientCloseException 死锁
+    for (auto &[id, conn] : staleConns)
+    {
+        LOG_INFO << "Heartbeat timeout, force close user " << id;
+        redisClient_.del("user_state:" + to_string(id));
+        redisClient_.del("user_server:" + to_string(id));
+        conn->forceClose();
+        {
+            lock_guard<mutex> hlock(heartMutex_);
+            userHeartBeat_.erase(id);
+        }
+        auto userOpt = userDao_.query(id);
+        if (userOpt) {
+            userOpt->setState("offline");
+            userDao_.updateState(*userOpt);
+        }
+        {
+            lock_guard<mutex> lock(connMutex_);
+            userConnMap_.erase(id);
+        }
+    }
+}
+
+// 一对一聊天
+void ChatService::onChat(const TcpConnectionPtr &conn, json &js, Timestamp time)
+{
+    int fromid = js["fromid"].get<int>();
+    int toid = js["toid"].get<int>();
+    string msg = js["msg"].get<string>();
+
+    // 永久存储消息
+    messageDao_.insert(fromid, toid, "single", msg);
+
+    bool delivered = false;
+    {
+        lock_guard<mutex> lock(connMutex_);
+        auto it = userConnMap_.find(toid);
+        if (it != userConnMap_.end())
+        {
+            it->second->send(js.dump() + "\r\n");
+            delivered = true;
+        }
+    }
+    if (delivered) return;
+
+    // 本地查不到, 查 Redis 看是否在其他服务器在线
+    string key = "user_server:" + to_string(toid);
+    string server = redisClient_.get(key);
+    if (!server.empty())
+    {
+        json redisMsg;
+        redisMsg["type"] = "chat";
+        redisMsg["original"] = js;
+        redisClient_.publish("chat_msg", redisMsg.dump());
+        return;
+    }
+    // 真离线, 存离线消息 + 记录未读
+    offlineMsgDao_.insert(toid, fromid, js.dump());
+    unreadMsgDao_.insertOrUpdate(toid, fromid, "single");
+}
+
+// 重置用户的状态
+void ChatService::reset()
+{
+    userDao_.resetState();
+}
+
+// 发送好友申请
+void ChatService::addFriend(const TcpConnectionPtr &conn, json &js, Timestamp time)
+{
+    int userid = js["id"].get<int>();
+    int friendid = js["friendid"].get<int>();
+
+    json response;
+    response["msgid"] = FRIEND_REQUEST_ACK;
+
+    // 检查目标用户是否存在
+    auto userOpt = userDao_.query(friendid);
+    if (!userOpt)
+    {
+        response["errno"] = 1;
+        response["errmsg"] = "用户不存在";
+        sendMsg(conn, response.dump());
+        return;
+    }
+
+    // 检查是否已经是好友
+    auto friends = friendDao_.query(userid);
+    for (auto &f : friends)
+    {
+        if (f.getId() == friendid)
+        {
+            response["errno"] = 2;
+            response["errmsg"] = "已经是好友";
+            sendMsg(conn, response.dump());
+            return;
+        }
+    }
+
+    // 写入好友申请表
+    string message = js.value("message", "");
+    if (friendRequestDao_.insert(userid, friendid, message))
+    {
+        response["errno"] = 0;
+        response["errmsg"] = "好友申请已发送";
+    }
+    else
+    {
+        response["errno"] = 3;
+        response["errmsg"] = "发送失败(可能已发送过申请)";
+    }
+    sendMsg(conn, response.dump());
+}
+
+// 创建群组业务
+void ChatService::createGroup(const TcpConnectionPtr &conn, json &js, Timestamp time)
+{
+    int userid = js["userid"].get<int>();
+    string name = js["groupname"];
+    string desc = js["groupdesc"];
+
+    Group group(-1, name, desc);
+    // 创建群组时同时记录创建者id
+    if (groupDao_.createGroup(group, userid))
+    {
+        // 创建者自动成为群成员，角色为creator
+        groupDao_.addGroup(userid, group.getId(), "creator");
+    }
+}
+
+// 加入群组
+void ChatService::addGroup(const TcpConnectionPtr &conn, json &js, Timestamp time)
+{
+    int userid = js["id"].get<int>();
+    int groupid = js["groupid"].get<int>();
+    groupDao_.addGroup(userid, groupid, "normal");
+}
+
+// 群组聊天业务
+void ChatService::groupChat(const TcpConnectionPtr &conn, json &js, Timestamp time)
+{
+    int userid = js["id"].get<int>();
+    int groupid = js["groupid"].get<int>();
+    string msg = js["msg"].get<string>();
+
+    // 永久存储消息
+    messageDao_.insert(userid, groupid, "group", msg);
+
+    // 查询指定组的其他成员id
+    vector<int> useridVec = groupDao_.queryGroupUsers(userid, groupid);
+
+    // 先收集本地在线用户 (持锁查找, 锁外发送)
+    vector<TcpConnectionPtr> localConns;
+    {
+        lock_guard<mutex> lock(connMutex_);
+        for (auto id : useridVec)
+        {
+            auto it = userConnMap_.find(id);
+            if (it != userConnMap_.end())
+            {
+                localConns.push_back(it->second);
+            }
+        }
+    }
+
+    // 锁外发送本地消息
+    string dump = js.dump();
+    for (auto &c : localConns)
+    {
+        c->send(dump + "\r\n");
+    }
+
+    // 处理非本地用户: Redis 转发或存离线
+    unordered_set<int> localIds;
+    {
+        lock_guard<mutex> lock(connMutex_);
+        for (auto id : useridVec)
+        {
+            if (userConnMap_.count(id)) localIds.insert(id);
+        }
+    }
+    for (auto id : useridVec)
+    {
+        if (localIds.count(id)) continue;
+        string key = "user_server:" + to_string(id);
+        string server = redisClient_.get(key);
+        if (!server.empty())
+        {
+            json redisMsg;
+            redisMsg["type"] = "group_chat";
+            redisMsg["original"] = js;
+            redisClient_.publish("chat_msg", redisMsg.dump());
+        }
+        else
+        {
+            offlineMsgDao_.insert(id, userid, js.dump());
+            unreadMsgDao_.insertOrUpdate(id, groupid, "group");
+        }
+    }
+}
+
+// 处理退出登录
+void ChatService::loginout(const TcpConnectionPtr &conn, json &js, Timestamp time)
+{
+    int userid = js["id"].get<int>();
+
+    {
+        lock_guard<mutex> lock(connMutex_);
+        auto it = userConnMap_.find(userid);
+        if (it != userConnMap_.end())
+        {
+            userConnMap_.erase(it);
+        }
+    }
+
+    // 更新用户状态为离线
+    User user;
+    user.setId(userid);
+    user.setState("offline");
+    userDao_.updateState(user);
+
+    // 清除 Redis 在线状态
+    redisClient_.del("user_state:" + to_string(userid));
+    redisClient_.del("user_server:" + to_string(userid));
+}
+
+// 跨服一对一聊天 (Redis 订阅回调调用)
+void ChatService::crossServerChat(json &js)
+{
+    int toid = js["toid"].get<int>();
+    lock_guard<mutex> lock(connMutex_);
+    auto it = userConnMap_.find(toid);
+    if (it != userConnMap_.end())
+    {
+        it->second->send(js.dump() + "\r\n");
+    }
+}
+
+// 跨服群聊天 (Redis 订阅回调调用)
+void ChatService::crossServerGroupChat(json &js)
+{
+    int groupid = js["groupid"].get<int>();
+    int userid = js["id"].get<int>();
+    vector<int> useridVec = groupDao_.queryGroupUsers(userid, groupid);
+    lock_guard<mutex> lock(connMutex_);
+    for (auto id : useridVec)
+    {
+        auto it = userConnMap_.find(id);
+        if (it != userConnMap_.end())
+        {
+            it->second->send(js.dump() + "\r\n");
+        }
+    }
+}
+
+// 查询聊天历史
+void ChatService::queryChatHistory(const TcpConnectionPtr &conn, json &js, Timestamp time)
+{
+    int userid = js["id"].get<int>();
+
+    json response;
+    response["msgid"] = QUERY_CHAT_HISTORY_ACK;
+
+    if (js.contains("peerid"))
+    {
+        // 单聊历史
+        int peerid = js["peerid"].get<int>();
+        int limit = js.value("limit", 50);
+        response["history"] = messageDao_.queryHistory(userid, peerid, limit);
+        response["peerid"] = peerid;
+        // 清除对该会话的未读
+        unreadMsgDao_.clear(userid, peerid, "single");
+    }
+    else if (js.contains("groupid"))
+    {
+        // 群聊历史
+        int groupid = js["groupid"].get<int>();
+        int limit = js.value("limit", 50);
+        response["history"] = messageDao_.queryGroupHistory(groupid, limit);
+        response["groupid"] = groupid;
+        // 清除对该群的未读
+        unreadMsgDao_.clear(userid, groupid, "group");
+    }
+    else
+    {
+        response["errno"] = 1;
+        response["errmsg"] = "缺少 peerid 或 groupid";
+    }
+
+    sendMsg(conn, response.dump());
+}
+
+// 发送好友申请 (addFriend 已改为 friendRequest 逻辑, 此函数保留兼容)
+void ChatService::friendRequest(const TcpConnectionPtr &conn, json &js, Timestamp time)
+{
+    // 复用 addFriend 的逻辑
+    addFriend(conn, js, time);
+}
+
+// 查询好友申请列表
+void ChatService::queryFriendRequest(const TcpConnectionPtr &conn, json &js, Timestamp time)
+{
+    int userid = js["id"].get<int>();
+
+    json response;
+    response["msgid"] = QUERY_FRIEND_REQUEST_ACK;
+    response["errno"] = 0;
+    response["requests"] = friendRequestDao_.queryPending(userid);
+
+    sendMsg(conn, response.dump());
+}
+
+// 处理好友申请 (同意/拒绝)
+void ChatService::handleFriendRequest(const TcpConnectionPtr &conn, json &js, Timestamp time)
+{
+    int requestid = js["requestid"].get<int>();
+    bool accept = js["accept"].get<bool>();
+
+    json response;
+    response["msgid"] = HANDLE_FRIEND_REQUEST_ACK;
+
+    if (accept)
+    {
+        // 查询申请信息以获取双方 id
+        // 直接更新状态, 然后添加双向好友关系
+        if (friendRequestDao_.updateStatus(requestid, "accepted"))
+        {
+            // 通过 requestid 查 fromid/toid — 需要从请求中获取
+            // 但 DAO 层没有 queryById, 直接用客户端传来的 fromid
+            int fromid = js["fromid"].get<int>();
+            int toid = js["toid"].get<int>();
+            friendDao_.insert(fromid, toid);
+            friendDao_.insert(toid, fromid);
+            response["errno"] = 0;
+            response["errmsg"] = "已同意, 好友关系已建立";
+            response["friendid"] = fromid;
+        }
+        else
+        {
+            response["errno"] = 1;
+            response["errmsg"] = "操作失败";
+        }
+    }
+    else
+    {
+        friendRequestDao_.updateStatus(requestid, "rejected");
+        response["errno"] = 0;
+        response["errmsg"] = "已拒绝";
+    }
+
+    sendMsg(conn, response.dump());
+}

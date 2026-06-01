@@ -1,0 +1,31 @@
+# Build
+build/
+cmake-build-debug/
+cmake-build-*/
+bin/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Test binaries
+test/**/bin/
+test/**/*.exe
+test/testjson/testjson
+
+# Claude
+.claude/
+
+# Interview / Resume
+question.md
+resume_project.md
+use.txt
+
+# Logs
+logs/
