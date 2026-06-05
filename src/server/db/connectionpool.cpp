@@ -141,23 +141,28 @@ shared_ptr<MySQL>ConnectionPool::getConnection()
         return nullptr;
     }
     //当智能指针的引用计数为0时，析构函数会自动将连接重新放入线程池
-    shared_ptr<MySQL>sp(connectionQue_.front(), [&](MySQL* pcon)
+    shared_ptr<MySQL>sp(connectionQue_.front(), [this](MySQL* pcon)
         {
+            if (stop_.load())
+            {
+                // 池正在退出, 直接释放, 不回队列
+                delete pcon;
+                return;
+            }
             unique_lock<mutex> lock(queMutex_);
             if (stop_.load())
             {
-                // 池正在退出，直接释放连接资源
                 lock.unlock();
                 delete pcon;
                 return;
             }
-            pcon->refreshAliveTime(); // 刷新一下开始空闲的起始时间
+            pcon->refreshAliveTime();
             connectionQue_.push(pcon);
             cv.notify_one();
         }
     );
     connectionQue_.pop();
-    cv.notify_all();
+    cv.notify_one();  // 唤醒一个等待者 (生产者或消费者)
     return sp;
 }
 
@@ -166,34 +171,30 @@ void ConnectionPool::produceConnectionTask()
 {
     for (;;)
     {
-        if (stop_.load())
+        unique_lock<mutex> lock(queMutex_);
+        // 等待: 队列为空 且 还能扩连接 时才唤醒
+        cv.wait(lock, [this]() {
+            return stop_.load()
+                || (connectionQue_.empty() && currentSize_.load() < maxSize_);
+        });
+        lock.unlock();
+
+        if (stop_.load()) break;
+
+        // 此时一定满足: 队列空 && currentSize_ < maxSize_
+        MySQL* conn = new MySQL();
+        if (conn->connect(ip_, port_, username_, password_, dbname_))
         {
-            break;
+            lock.lock();
+            connectionQue_.push(conn);
+            ++currentSize_;
+            lock.unlock();
+            cv.notify_one();
         }
-        while (!stop_.load() && !connectionQue_.empty())
+        else
         {
-           unique_lock<mutex>lock(queMutex_);
-           cv.wait(lock);//队列不为空，生产者线程进入等待状态
+            delete conn;
         }
-        if (stop_.load())
-        {
-            break;
-        }
-        if (currentSize_.load() < maxSize_)
-        {
-            MySQL* conn = new MySQL();
-            if (conn->connect(ip_, port_, username_, password_, dbname_))
-            {
-                connectionQue_.push(conn);
-                ++currentSize_;
-            } 
-            else
-            {
-                delete conn; // 连接失败，释放资源
-            }
-        }
-        //通知消费者线程，可以连接了
-        cv.notify_all();
     }
 }
 
@@ -201,36 +202,33 @@ void ConnectionPool::scannerConnectionTask()
 {
     for (;;)
     {
-        if (stop_.load())
+        if (stop_.load()) break;
+
+        // 等待 maxIdleTime 或被 stop 通知唤醒
         {
-            break;
-        }
-        {
-            // 带条件的等待: 30s 超时或 stop_ 通知
             unique_lock<mutex> lock(queMutex_);
             scannerCv_.wait_for(lock, chrono::seconds(maxIdleTime_), [this]() {
                 return stop_.load();
             });
         }
-        if (stop_.load())
-        {
-            break;
-        }
+        if (stop_.load()) break;
 
-        // 扫描整个队列，释放多余的连接
+        // 持锁扫描, 避免读到不一致的 aliveTime
         unique_lock<mutex> lock(queMutex_);
-        while (currentSize_.load() > initSize_)
+        while (!connectionQue_.empty() && currentSize_.load() > initSize_)
         {
             MySQL* p = connectionQue_.front();
-            if (p->getAliveeTime() >= (maxIdleTime_ * 1000))
+            if (p->getAliveeTime() >= (maxIdleTime_ * CLOCKS_PER_SEC))
             {
                 connectionQue_.pop();
                 --currentSize_;
-                delete p; // 调用~MySQL()释放连接
+                lock.unlock();
+                delete p;         // 释放连接 (可能耗时, 不持锁)
+                lock.lock();
             }
             else
             {
-                break; // 队头的连接没有超过_maxIdleTime，其它连接肯定没有
+                break; // 队头连接未超时, 后面的更新, 直接退出
             }
         }
     }
