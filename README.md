@@ -112,6 +112,8 @@ CHAT/
 │       └── ChatClient.cpp
 ├── thirdparty/
 │   └── json.hpp             # nlohmann/json
+├── scripts/
+│   └── start.sh             # 一键启动/停止 (single / cluster)
 ├── bin/                     # 编译产物
 └── build/                   # CMake 构建目录
 ```
@@ -130,7 +132,9 @@ CHAT/
 - **心跳检测** — 每 30s 客户端静默 ping, 服务端 30s 超时踢下线
 - **断线重连** — 客户端检测断线后 3s 自动重连 + 自动重新登录
 - **跨服消息** — Redis Pub/Sub + Nginx 负载均衡
-- **SQL 注入防护** — mysql_real_escape_string 参数化查询
+- **SQL 注入防护** — 字符串参数统一走 updateStmt/queryStmt 参数化（`?` 占位 + 动态转义 + 占位符数量校验），数字走 `to_string(int)`
+- **业务线程池** — handler 在独立线程池执行, 同步 DB/Redis 不阻塞 IO 事件循环（实测吞吐提升明显）
+- **服务端日志** — muduo `LOG_` 统一日志, 报文脱敏（登录/注册剔除密码字段）
 - **连接池** — 自动扩缩容 + 空闲回收
 
 ---
@@ -185,18 +189,22 @@ mysql -u root -p < src/server/db/init.sql
 
 ```json
 {
-    "ip": "127.0.0.1",
-    "port": 3306,
-    "username": "root",
-    "password": "123456",
-    "dbname": "chatserver",
-    "initSize": 10,
-    "maxSize": 1024,
-    "maxIdleTime": 60,
-    "ConnectTimeout": 100,
-    "redis_ip": "127.0.0.1",
-    "redis_port": 6379,
-    "redis_password": ""
+    "mysql": {
+        "ip": "127.0.0.1",
+        "port": 3306,
+        "username": "root",
+        "password": "123456",
+        "dbname": "chatserver",
+        "initSize": 10,
+        "maxSize": 1024,
+        "maxIdleTime": 60,
+        "ConnectTimeout": 100
+    },
+    "redis": {
+        "ip": "127.0.0.1",
+        "port": 6379,
+        "password": ""
+    }
 }
 ```
 
@@ -210,38 +218,43 @@ make -j$(nproc)
 
 编译产物在 `bin/ChatServer` 和 `bin/ChatClient`.
 
-### 7. 运行 (单机模式)
+### 7. 一键启动（推荐）
+
+先启动 Redis 与 MySQL，然后：
 
 ```bash
-# 终端 1: Redis
+./scripts/start.sh single     # 单机单端口 (ChatServer@6000)
+./scripts/start.sh cluster    # nginx 单机多实例 (6001/6002/6003 + nginx@6000)
+./scripts/start.sh status     # 查看进程状态
+./scripts/start.sh stop       # 停止所有
+```
+
+启动后客户端统一连入口 6000：
+
+```bash
+./bin/ChatClient 127.0.0.1 6000   # single 直连; cluster 经 nginx 负载均衡
+```
+
+### 8. 手动运行（等价方式）
+
+单机模式:
+```bash
 redis-server
-
-# 终端 2: 服务器
 ./bin/ChatServer 6000
-
-# 终端 3: 客户端
 ./bin/ChatClient 127.0.0.1 6000
 ```
 
-### 8. 运行 (多机集群 + Nginx 负载均衡)
-
+多机集群 + Nginx 负载均衡:
 ```bash
-# 终端 1: Redis
 redis-server
-
-# 终端 2-4: 多个服务器实例
 ./bin/ChatServer 6001
 ./bin/ChatServer 6002
 ./bin/ChatServer 6003
-
-# 终端 5: Nginx 负载均衡
-sudo nginx -c $(pwd)/config/nginx.conf
-
-# 终端 6+: 客户端连 Nginx (不直连后端)
-./bin/ChatClient 127.0.0.1 6000
+nginx -c $(pwd)/config/nginx.conf
+./bin/ChatClient 127.0.0.1 6000   # 客户端连 Nginx, 不直连后端
 ```
 
-Nginx 会将连接轮询分配到 6001/6002/6003. 关闭 Nginx: `sudo nginx -s stop`.
+Nginx 会将连接轮询分配到 6001/6002/6003. 关闭: `./scripts/start.sh stop` 或 `nginx -s stop`.
 
 ---
 
@@ -360,8 +373,11 @@ JSON 格式, `\r\n` 结尾.
 
 ## 技术要点
 
-- **单例模式**: ChatService (业务层), ConnectionPool (连接池)
-- **消息分发**: `unordered_map<int, MsgHandler>` 注册 + 运行时 dispatch
+- **单例模式**: ChatService (业务层), ConnectionPool (连接池), 返回引用消除裸指针所有权歧义
+- **消息分发**: `unordered_map<int, MsgHandler>` 注册 + 运行时 dispatch, handler 用 lambda 注册
+- **业务线程池**: `onMessage` 仅在 IO 线程解析协议并投递, 具体业务在线程池执行, 同步 DB/Redis 不阻塞事件循环
+- **优雅退出**: 信号处理器只置 `sig_atomic_t` 标志 (async-signal-safe), loop 线程每 0.2s 轮询后执行 reset + quit
+- **SQL 安全**: 动态 `escape()` 消除固定缓冲溢出; `updateStmt`/`queryStmt` 校验 `?` 数量与参数一致; 失败日志不打印完整 SQL 防敏感泄露
 - **客户端同步**: `condition_variable + wait_for(5s)` 阻塞等服务器响应
 - **请求序号匹配**: `requestSeq_`/`responseSeq_` 防止超时后晚到的响应污染下一次请求
 - **Redis 双连接**: publish 用同步连接, subscribe 用独立线程阻塞
