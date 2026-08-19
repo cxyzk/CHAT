@@ -1,13 +1,12 @@
 #include "dao/groupdao.hpp"
 #include "connectionpool.hpp"
-#include <cstring>
 using namespace std;
 
 bool GroupDao::createGroup(Group &group, int creatorid)
 {
     string sql = "insert into group_info(groupname, groupdesc, creatorid) values(?, ?, ?)";
 
-    auto conn = ConnectionPool::getConnectionPool()->getConnection();
+    auto conn = ConnectionPool::getConnectionPool().getConnection();
     if (conn && conn->updateStmt(sql, {group.getName(), group.getDesc(), to_string(creatorid)}))
     {
         group.setId(mysql_insert_id(conn->getConnection()));
@@ -18,19 +17,11 @@ bool GroupDao::createGroup(Group &group, int creatorid)
 
 void GroupDao::addGroup(int userid, int groupid, const string &role)
 {
-    auto conn = ConnectionPool::getConnectionPool()->getConnection();
+    auto conn = ConnectionPool::getConnectionPool().getConnection();
     if (!conn) return;
 
-    MYSQL *mysql = conn->getConnection();
-    char safeRole[64] = {0};
-    mysql_real_escape_string(mysql, safeRole, role.c_str(), role.size());
-
-    char sql[256] = {0};
-    snprintf(sql, sizeof(sql),
-        "insert into group_user(groupid, userid, grouprole) values(%d,%d,'%s')",
-        groupid, userid, safeRole);
-
-    conn->update(sql);
+    string sql = "insert into group_user(groupid, userid, grouprole) values(?, ?, ?)";
+    conn->updateStmt(sql, {to_string(groupid), to_string(userid), role});
 }
 
 vector<Group> GroupDao::queryGroups(int userid)
@@ -40,7 +31,7 @@ vector<Group> GroupDao::queryGroups(int userid)
                  "where b.userid=" + to_string(userid);
 
     vector<Group> groupVec;
-    auto conn = ConnectionPool::getConnectionPool()->getConnection();
+    auto conn = ConnectionPool::getConnectionPool().getConnection();
     if (!conn) return groupVec;
 
     MYSQL_RES *res = conn->query(sql);
@@ -50,10 +41,11 @@ vector<Group> GroupDao::queryGroups(int userid)
         while ((row = mysql_fetch_row(res)) != nullptr)
         {
             Group group;
-            group.setId(atoi(row[0]));
+            group.setId(stoi(row[0]));
+            //row[1] const char* 不能被move 
             group.setName(row[1]);
             group.setDesc(row[2]);
-            groupVec.push_back(group);
+            groupVec.push_back(std::move(group));
         }
         mysql_free_result(res);
     }
@@ -71,11 +63,11 @@ vector<Group> GroupDao::queryGroups(int userid)
             while ((row = mysql_fetch_row(memberRes)) != nullptr)
             {
                 GroupUser user;
-                user.setId(atoi(row[0]));
+                user.setId(stoi(row[0]));
                 user.setName(row[1]);
                 user.setState(row[2]);
                 user.setRole(row[3]);
-                group.getUsers().push_back(user);
+                group.getUsers().push_back(std::move(user));
             }
             mysql_free_result(memberRes);
         }
@@ -89,7 +81,7 @@ vector<int> GroupDao::queryGroupUsers(int userid, int groupid)
                + to_string(groupid) + " and userid!=" + to_string(userid);
 
     vector<int> idVec;
-    auto conn = ConnectionPool::getConnectionPool()->getConnection();
+    auto conn = ConnectionPool::getConnectionPool().getConnection();
     if (!conn) return idVec;
 
     MYSQL_RES *res = conn->query(sql);
@@ -98,7 +90,7 @@ vector<int> GroupDao::queryGroupUsers(int userid, int groupid)
     MYSQL_ROW row;
     while ((row = mysql_fetch_row(res)) != nullptr)
     {
-        idVec.push_back(atoi(row[0]));
+        idVec.push_back(stoi(row[0]));
     }
     mysql_free_result(res);
     return idVec;

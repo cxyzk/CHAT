@@ -1,37 +1,28 @@
 #include "dao/friendrequestdao.hpp"
 #include "connectionpool.hpp"
-#include <cstring>
 using namespace std;
 
 bool FriendRequestDao::insert(int fromid, int toid, const string &message)
 {
-    auto conn = ConnectionPool::getConnectionPool()->getConnection();
+    auto conn = ConnectionPool::getConnectionPool().getConnection();
     if (!conn) return false;
 
-    MYSQL *mysql = conn->getConnection();
-    char safeMsg[256] = {0};
-    mysql_real_escape_string(mysql, safeMsg, message.c_str(), message.size());
-
-    char sql[512] = {0};
-    snprintf(sql, sizeof(sql),
-        "insert into friend_request(fromid, toid, message) values(%d,%d,'%s')",
-        fromid, toid, safeMsg);
-
-    return conn->update(sql);
+    // 参数化语句: 留言 message 走 updateStmt 自动转义
+    string sql = "insert into friend_request(fromid, toid, message) values(?, ?, ?)";
+    return conn->updateStmt(sql, {to_string(fromid), to_string(toid), message});
 }
 
 vector<json> FriendRequestDao::queryPending(int userid)
 {
     vector<json> result;
-    auto conn = ConnectionPool::getConnectionPool()->getConnection();
+    auto conn = ConnectionPool::getConnectionPool().getConnection();
     if (!conn) return result;
 
-    char sql[512] = {0};
-    snprintf(sql, sizeof(sql),
-        "select fr.id, fr.fromid, u.name, fr.message, fr.createtime "
-        "from friend_request fr inner join user u on fr.fromid = u.id "
-        "where fr.toid=%d and fr.status='pending' order by fr.createtime desc",
-        userid);
+    //这里内连接其实就是为了查询这个fromid的name
+    string sql = "select fr.id, fr.fromid, u.name, fr.message, fr.createtime "
+                 "from friend_request fr inner join user u on fr.fromid = u.id "
+                 "where fr.toid=" + to_string(userid) +
+                 " and fr.status='pending' order by fr.createtime desc";
 
     MYSQL_RES *res = conn->query(sql);
     if (!res) return result;
@@ -40,12 +31,12 @@ vector<json> FriendRequestDao::queryPending(int userid)
     while ((row = mysql_fetch_row(res)) != nullptr)
     {
         json js;
-        js["requestid"] = atoi(row[0]);
-        js["fromid"] = atoi(row[1]);
+        js["requestid"] = stoi(row[0]);
+        js["fromid"] = stoi(row[1]);
         js["fromname"] = row[2] ? row[2] : "";
         js["message"] = row[3] ? row[3] : "";
         js["createtime"] = row[4] ? row[4] : "";
-        result.push_back(js);
+        result.push_back(std::move(js));
     }
     mysql_free_result(res);
     return result;
@@ -53,36 +44,25 @@ vector<json> FriendRequestDao::queryPending(int userid)
 
 bool FriendRequestDao::updateStatus(int requestid, const string &status)
 {
-    auto conn = ConnectionPool::getConnectionPool()->getConnection();
+    auto conn = ConnectionPool::getConnectionPool().getConnection();
     if (!conn) return false;
 
-    MYSQL *mysql = conn->getConnection();
-    char safeStatus[16] = {0};
-    mysql_real_escape_string(mysql, safeStatus, status.c_str(), status.size());
-
-    char sql[256] = {0};
-    snprintf(sql, sizeof(sql),
-        "update friend_request set status='%s' where id=%d",
-        safeStatus, requestid);
-
-    return conn->update(sql);
+    string sql = "update friend_request set status=? where id=?";
+    return conn->updateStmt(sql, {status, to_string(requestid)});
 }
 
 int FriendRequestDao::queryPendingCount(int userid)
 {
-    auto conn = ConnectionPool::getConnectionPool()->getConnection();
+    auto conn = ConnectionPool::getConnectionPool().getConnection();
     if (!conn) return 0;
 
-    char sql[256] = {0};
-    snprintf(sql, sizeof(sql),
-        "select count(*) from friend_request where toid=%d and status='pending'",
-        userid);
+    string sql = "select count(*) from friend_request where toid=" + to_string(userid) + " and status='pending'";
 
     MYSQL_RES *res = conn->query(sql);
     if (!res) return 0;
 
     MYSQL_ROW row = mysql_fetch_row(res);
-    int count = row ? atoi(row[0]) : 0;
+    int count = row ? stoi(row[0]) : 0;
     mysql_free_result(res);
     return count;
 }

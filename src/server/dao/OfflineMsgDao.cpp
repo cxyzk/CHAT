@@ -6,7 +6,7 @@ void OfflineMsgDao::insert(int userid, int fromid, const string &msg)
 {
     string sql = "insert into offline_message(userid, fromid, message) values(?, ?, ?)";
 
-    auto conn = ConnectionPool::getConnectionPool()->getConnection();
+    auto conn = ConnectionPool::getConnectionPool().getConnection();
     if (conn)
     {
         conn->updateStmt(sql, {to_string(userid), to_string(fromid), msg});
@@ -17,7 +17,7 @@ void OfflineMsgDao::remove(int userid)
 {
     string sql = "delete from offline_message where userid=" + to_string(userid);
 
-    auto conn = ConnectionPool::getConnectionPool()->getConnection();
+    auto conn = ConnectionPool::getConnectionPool().getConnection();
     if (conn)
     {
         conn->update(sql);
@@ -29,7 +29,7 @@ vector<string> OfflineMsgDao::query(int userid)
     string sql = "select message from offline_message where userid=" + to_string(userid);
 
     vector<string> vec;
-    auto conn = ConnectionPool::getConnectionPool()->getConnection();
+    auto conn = ConnectionPool::getConnectionPool().getConnection();
     if (!conn) return vec;
 
     MYSQL_RES *res = conn->query(sql);
@@ -38,7 +38,7 @@ vector<string> OfflineMsgDao::query(int userid)
     MYSQL_ROW row;
     while ((row = mysql_fetch_row(res)) != nullptr)
     {
-        vec.push_back(row[0]);
+        vec.emplace_back(row[0]);
     }
     mysql_free_result(res);
     return vec;

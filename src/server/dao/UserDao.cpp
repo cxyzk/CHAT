@@ -1,28 +1,20 @@
 #include "dao/userdao.hpp"
 #include "connectionpool.hpp"
 #include "password.h"
-#include <cstring>
 using namespace std;
 
 bool UserDao::insert(User &user)
 {
     user.setPassword(hashPassword(user.getPassword()));
 
-    auto conn = ConnectionPool::getConnectionPool()->getConnection();
+    auto conn = ConnectionPool::getConnectionPool().getConnection();
     if (!conn) return false;
 
-    MYSQL *mysql = conn->getConnection();
-    char name[128] = {0}, password[512] = {0}, state[16] = {0};
-    mysql_real_escape_string(mysql, name, user.getName().c_str(), user.getName().size());
-    mysql_real_escape_string(mysql, password, user.getPassword().c_str(), user.getPassword().size());
-    mysql_real_escape_string(mysql, state, user.getState().c_str(), user.getState().size());
+    MYSQL *mysql = conn->getConnection();   // 用于 mysql_insert_id
+    // 参数化语句: 字符串参数走 updateStmt 自动转义, 防注入且无缓冲溢出
+    string sql = "insert into user(name, password, state) values(?, ?, ?)";
 
-    char sql[1024] = {0};
-    snprintf(sql, sizeof(sql),
-        "insert into user(name, password, state) values('%s', '%s', '%s')",
-        name, password, state);
-
-    if (conn->update(sql))
+    if (conn->updateStmt(sql, {user.getName(), user.getPassword(), user.getState()}))
     {
         user.setId(mysql_insert_id(mysql));
         return true;
@@ -32,10 +24,9 @@ bool UserDao::insert(User &user)
 
 std::optional<User> UserDao::query(int id)
 {
-    char sql[1024] = {0};
-    snprintf(sql, sizeof(sql), "select id, name, password, state from user where id=%d", id);
+    string sql = "select id, name, password, state from user where id=" + to_string(id);
 
-    auto conn = ConnectionPool::getConnectionPool()->getConnection();
+    auto conn = ConnectionPool::getConnectionPool().getConnection();
     if (!conn) return std::nullopt;
 
     MYSQL_RES *res = conn->query(sql);
@@ -45,7 +36,7 @@ std::optional<User> UserDao::query(int id)
     if (!row) { mysql_free_result(res); return std::nullopt; }
 
     User user;
-    user.setId(atoi(row[0]));
+    user.setId(stoi(row[0]));
     user.setName(row[1]);
     user.setPassword(row[2]);
     user.setState(row[3]);
@@ -55,24 +46,18 @@ std::optional<User> UserDao::query(int id)
 
 bool UserDao::updateState(const User &user)
 {
-    auto conn = ConnectionPool::getConnectionPool()->getConnection();
+    auto conn = ConnectionPool::getConnectionPool().getConnection();
     if (!conn) return false;
 
-    MYSQL *mysql = conn->getConnection();
-    char state[16] = {0};
-    mysql_real_escape_string(mysql, state, user.getState().c_str(), user.getState().size());
-
-    char sql[256] = {0};
-    snprintf(sql, sizeof(sql), "update user set state='%s' where id=%d", state, user.getId());
-
-    return conn->update(sql);
+    string sql = "update user set state=? where id=?";
+    return conn->updateStmt(sql, {user.getState(), to_string(user.getId())});
 }
 
 bool UserDao::resetState()
 {
     string sql = "update user set state='offline' where state='online'";
 
-    auto conn = ConnectionPool::getConnectionPool()->getConnection();
+    auto conn = ConnectionPool::getConnectionPool().getConnection();
     if (conn && conn->update(sql))
     {
         return true;
