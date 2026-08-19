@@ -13,9 +13,10 @@ public:
 
 public:
     void setId(int id) { this->id = id; }
-    void setName(std::string name) { this->name = name; }
-    void setPassword(std::string password) { this->password = password; }
-    void setState(std::string state) { this->state = state; }
+    // setter 按值传参 + move: 右值零拷贝, 左值一次拷贝; 避免 const& 在右值场景多拷一次
+    void setName(std::string name) { this->name = std::move(name); }
+    void setPassword(std::string password) { this->password = std::move(password); }
+    void setState(std::string state) { this->state = std::move(state); }
 
 
     int getId() const { return id; }

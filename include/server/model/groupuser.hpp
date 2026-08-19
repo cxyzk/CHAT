@@ -5,7 +5,7 @@
 class GroupUser:public User
 {
     public:
-    void setRole(std::string role) { this->role = role; }
+    void setRole(std::string role) { this->role = std::move(role); }
     std::string getRole() { return this->role; }
 
 private:

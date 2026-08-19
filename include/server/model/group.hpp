@@ -15,8 +15,8 @@ public:
     }
 
     void setId(int id) { this->id = id; }
-    void setName(std::string name) { this->name = name; }
-    void setDesc(std::string desc) { this->desc = desc; }
+    void setName(std::string name) { this->name = std::move(name); }
+    void setDesc(std::string desc) { this->desc = std::move(desc); }
 
     int getId() { return this->id; }
     std::string getName() { return this->name; }
