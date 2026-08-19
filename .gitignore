@@ -22,6 +22,9 @@ test/testjson/testjson
 # Claude
 .claude/
 
+# Reasonix
+.reasonix/
+
 # Interview / Resume
 question.md
 resume_project.md
