@@ -26,7 +26,7 @@ class ChatService
 {
 public:
     // 获取单例对象的接口函数
-    static ChatService *instance();
+    static ChatService &instance();
     // 处理登录
     void login(const TcpConnectionPtr &conn, json &js, Timestamp time);
     // 处理注册

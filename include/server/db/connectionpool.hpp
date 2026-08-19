@@ -16,7 +16,7 @@ class ConnectionPool
 {
 public:
 	//获取连接池 单例模式
-	static ConnectionPool* getConnectionPool();
+	static ConnectionPool& getConnectionPool();
 	~ConnectionPool();
 	//生产新的连接
 	void produceConnectionTask();

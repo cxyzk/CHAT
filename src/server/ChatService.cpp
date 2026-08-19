@@ -14,30 +14,30 @@ static inline void sendMsg(const TcpConnectionPtr &conn, const string &msg)
     conn->send(msg + "\r\n");
 }
 
-// 获取单例对象的接口函数
-ChatService *ChatService::instance()
+// 获取单例对象的接口函数 (返回引用, 消除裸指针所有权歧义)
+ChatService &ChatService::instance()
 {
     static ChatService service;
-    return &service;
+    return service;
 }
 
 ChatService::ChatService()
 {
     // 注册消息id和对应的业务处理方法
-    // 绑定器 相当于lambda表达式，绑定成员函数和占位符
-    msgHandlerMap_[LOGIN_MSG] = std::bind(&ChatService::login, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3);
-    msgHandlerMap_[REG_MSG] = std::bind(&ChatService::reg, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3);
-    msgHandlerMap_[ONE_CHAT_MSG] = std::bind(&ChatService::onChat, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3);
-    msgHandlerMap_[ADD_FRIEND_MSG] = std::bind(&ChatService::addFriend, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3);
-    msgHandlerMap_[CREATE_GROUP_MSG] = std::bind(&ChatService::createGroup, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3);
-    msgHandlerMap_[ADD_GROUP_MSG] = std::bind(&ChatService::addGroup, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3);
-    msgHandlerMap_[GROUP_CHAT_MSG] = std::bind(&ChatService::groupChat, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3);
-    msgHandlerMap_[LOGINOUT_MSG] = std::bind(&ChatService::loginout, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3);
-    msgHandlerMap_[PING_MSG] = std::bind(&ChatService::ping, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3);
-    msgHandlerMap_[QUERY_CHAT_HISTORY_MSG] = std::bind(&ChatService::queryChatHistory, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3);
-    msgHandlerMap_[FRIEND_REQUEST_MSG] = std::bind(&ChatService::friendRequest, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3);
-    msgHandlerMap_[QUERY_FRIEND_REQUEST_MSG] = std::bind(&ChatService::queryFriendRequest, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3);
-    msgHandlerMap_[HANDLE_FRIEND_REQUEST_MSG] = std::bind(&ChatService::handleFriendRequest, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3);
+    // 用 lambda 代替 std::bind: 参数类型清晰, 可读性与类型安全更好
+    msgHandlerMap_[LOGIN_MSG] = [this](const TcpConnectionPtr &conn, json &js, Timestamp time) { login(conn, js, time); };
+    msgHandlerMap_[REG_MSG] = [this](const TcpConnectionPtr &conn, json &js, Timestamp time) { reg(conn, js, time); };
+    msgHandlerMap_[ONE_CHAT_MSG] = [this](const TcpConnectionPtr &conn, json &js, Timestamp time) { onChat(conn, js, time); };
+    msgHandlerMap_[ADD_FRIEND_MSG] = [this](const TcpConnectionPtr &conn, json &js, Timestamp time) { addFriend(conn, js, time); };
+    msgHandlerMap_[CREATE_GROUP_MSG] = [this](const TcpConnectionPtr &conn, json &js, Timestamp time) { createGroup(conn, js, time); };
+    msgHandlerMap_[ADD_GROUP_MSG] = [this](const TcpConnectionPtr &conn, json &js, Timestamp time) { addGroup(conn, js, time); };
+    msgHandlerMap_[GROUP_CHAT_MSG] = [this](const TcpConnectionPtr &conn, json &js, Timestamp time) { groupChat(conn, js, time); };
+    msgHandlerMap_[LOGINOUT_MSG] = [this](const TcpConnectionPtr &conn, json &js, Timestamp time) { loginout(conn, js, time); };
+    msgHandlerMap_[PING_MSG] = [this](const TcpConnectionPtr &conn, json &js, Timestamp time) { ping(conn, js, time); };
+    msgHandlerMap_[QUERY_CHAT_HISTORY_MSG] = [this](const TcpConnectionPtr &conn, json &js, Timestamp time) { queryChatHistory(conn, js, time); };
+    msgHandlerMap_[FRIEND_REQUEST_MSG] = [this](const TcpConnectionPtr &conn, json &js, Timestamp time) { friendRequest(conn, js, time); };
+    msgHandlerMap_[QUERY_FRIEND_REQUEST_MSG] = [this](const TcpConnectionPtr &conn, json &js, Timestamp time) { queryFriendRequest(conn, js, time); };
+    msgHandlerMap_[HANDLE_FRIEND_REQUEST_MSG] = [this](const TcpConnectionPtr &conn, json &js, Timestamp time) { handleFriendRequest(conn, js, time); };
 
     // 初始化 Redis 连接
     {
@@ -57,9 +57,10 @@ ChatService::ChatService()
             try { ifs >> configJs; } catch (...) {}
         }
 
-        string redisIp = configJs.value("redis_ip", "127.0.0.1");
-        int redisPort = configJs.value("redis_port", 6379);
-        string redisPwd = configJs.value("redis_password", "");
+        // 配置按 redis 分组读取
+        string redisIp = configJs["redis"].value("ip", "127.0.0.1");
+        int redisPort = configJs["redis"].value("port", 6379);
+        string redisPwd = configJs["redis"].value("password", "");
 
         if (redisClient_.connect(redisIp, redisPort, redisPwd))
         {
@@ -567,6 +568,8 @@ void ChatService::queryChatHistory(const TcpConnectionPtr &conn, json &js, Times
         // 单聊历史
         int peerid = js["peerid"].get<int>();
         int limit = js.value("limit", 50);
+        if (limit < 1) limit = 1;        // 防御: 防负数/超大值导致全量历史回传
+        if (limit > 200) limit = 200;
         response["history"] = messageDao_.queryHistory(userid, peerid, limit);
         response["peerid"] = peerid;
         // 清除对该会话的未读
@@ -577,6 +580,8 @@ void ChatService::queryChatHistory(const TcpConnectionPtr &conn, json &js, Times
         // 群聊历史
         int groupid = js["groupid"].get<int>();
         int limit = js.value("limit", 50);
+        if (limit < 1) limit = 1;        // 防御: 防负数/超大值导致全量历史回传
+        if (limit > 200) limit = 200;
         response["history"] = messageDao_.queryGroupHistory(groupid, limit);
         response["groupid"] = groupid;
         // 清除对该群的未读

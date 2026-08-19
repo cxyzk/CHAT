@@ -1,8 +1,11 @@
 #include "connectionpool.hpp"
 #include "public.hpp"
 #include "json.hpp"
+#include <muduo/base/Logging.h>
 #include <fstream>
 #include <iostream>
+#include <thread>
+#include <chrono>
 using namespace std;
 ConnectionPool::ConnectionPool()
 {
@@ -24,7 +27,7 @@ ConnectionPool::ConnectionPool()
         else
         {
             delete p;
-            cerr << "init connection " << i << " failed" << endl;
+            LOG_ERROR << "init connection " << i << " failed";
         }
     }
     //启动一个新的线程，作为连接生产者
@@ -62,10 +65,10 @@ ConnectionPool::~ConnectionPool()
 }
 
 //获取单例对象
-ConnectionPool* ConnectionPool::getConnectionPool()
+ConnectionPool &ConnectionPool::getConnectionPool()
 {
     static ConnectionPool cp;
-	return &cp;
+	return cp;
 }
 //加载配置文件
 bool ConnectionPool::loadConfigFile()
@@ -83,7 +86,7 @@ bool ConnectionPool::loadConfigFile()
     }
     if (!ifs.is_open())
     {
-        std::cout << "config.json 打开失败（已尝试 " CONFIG_FILE " 、 " CONFIG_FILE_ALT "）" << std::endl;
+        LOG_ERROR << "config.json 打开失败（已尝试 " CONFIG_FILE " 、 " CONFIG_FILE_ALT "）";
         return false;
     }
     json js;
@@ -94,26 +97,27 @@ bool ConnectionPool::loadConfigFile()
     }
     catch (const std::exception& e)
     {
-        std::cout << "解析 config.json 失败: " << e.what() << std::endl;
+        LOG_ERROR << "解析 config.json 失败: " << e.what();
         return false;
     }
 
     try
     {
-        ip_ = js.at("ip").get<std::string>();
+        // 配置按 mysql 分组读取
+        ip_ = js.at("mysql").at("ip").get<std::string>();
         // json 是 int，成员是 unsigned short，这里做个转换
-        port_ = static_cast<unsigned short>(js.at("port").get<int>());
-        username_ = js.at("username").get<string>();
-        password_ = js.at("password").get<string>();
-        dbname_ = js.at("dbname").get<string>();
-        initSize_ = js.at("initSize").get<int>();
-        maxSize_ = js.at("maxSize").get<int>();
-        maxIdleTime_ = js.at("maxIdleTime").get<int>();
-        ConnectTimeout_ = js.at("ConnectTimeout").get<int>();
+        port_ = static_cast<unsigned short>(js.at("mysql").at("port").get<int>());
+        username_ = js.at("mysql").at("username").get<string>();
+        password_ = js.at("mysql").at("password").get<string>();
+        dbname_ = js.at("mysql").at("dbname").get<string>();
+        initSize_ = js.at("mysql").at("initSize").get<int>();
+        maxSize_ = js.at("mysql").at("maxSize").get<int>();
+        maxIdleTime_ = js.at("mysql").at("maxIdleTime").get<int>();
+        ConnectTimeout_ = js.at("mysql").at("ConnectTimeout").get<int>();
     }
     catch (const std::exception& e)
     {
-       cout << "config.json 字段缺失或类型错误: " << e.what() << std::endl;
+        LOG_ERROR << "config.json 字段缺失或类型错误: " << e.what();
         return false;
     }
 
@@ -131,7 +135,7 @@ shared_ptr<MySQL>ConnectionPool::getConnection()
         {
             if (connectionQue_.empty())
             {
-                cout << "连接超时!" << endl;
+                LOG_WARN << "连接超时!";
                 return nullptr;
             }
         }
@@ -194,6 +198,8 @@ void ConnectionPool::produceConnectionTask()
         else
         {
             delete conn;
+            // DB 不可用时避免忙循环空转: 退避 500ms 再重试
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
         }
     }
 }
