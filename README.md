@@ -67,7 +67,7 @@ CHAT/
 │   └── server/
 │       ├── chatserver.hpp   # 服务器 TcpServer 封装
 │       ├── chatservice.hpp  # 业务层单例 (消息分发/路由)
-│       ├── password.h       # SHA256 密码哈希
+│       ├── password.h       # Argon2id 密码加盐哈希 (libsodium)
 │       ├── model/           # 数据模型
 │       │   ├── user.hpp
 │       │   ├── group.hpp
@@ -122,7 +122,7 @@ CHAT/
 
 ## 功能
 
-- **注册/登录** — 密码 SHA256 哈希, 防重复登录检测
+- **注册/登录** — 密码 Argon2id 加盐哈希 (libsodium, 抗 GPU 破解), 防重复登录检测
 - **一对一聊天** — 在线实时推送, 离线存 MySQL, 消息永久保存
 - **好友申请** — 发送申请 → 对方查看 → 同意/拒绝, 不直接添加
 - **群组** — 创建 / 加入 / 群聊天
@@ -151,7 +151,7 @@ CHAT/
 | Redis | ≥ 5.0 | 跨服总线 |
 | muduo | latest | 网络库 |
 | hiredis | latest | Redis 客户端 |
-| OpenSSL | ≥ 1.1 | SHA256 |
+| libsodium | ≥ 1.0.18 | Argon2id 密码加盐哈希 (`apt install libsodium-dev`), 已取代 OpenSSL SHA256 |
 | nginx-full | ≥ 1.24 | 负载均衡 (可选) |
 
 ### 2. 安装 muduo

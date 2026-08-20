@@ -114,7 +114,8 @@ void RedisClient::subscriberThread()
 
     LOG_INFO << "Redis subscriber started: " << subscribeChannel_;
 
-    // 用 poll 做超时轮询, 实现 100ms 内响应退出
+    // 用 poll 做超时轮询, 实现 100ms 内响应退出 
+    //这里后面可以采用epoll来写 
     while (!stop_)
     {
         struct pollfd pfd;

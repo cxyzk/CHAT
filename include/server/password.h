@@ -2,20 +2,35 @@
 #define PASSWORD_H
 
 #include <string>
-#include <openssl/sha.h>
-#include <iomanip>
-#include <sstream>
+#include <sodium.h>
 
-// SHA-256 密码加密
+// Argon2id 加盐密码哈希, 基于 libsodium (apt install libsodium-dev)
+// crypto_pwhash_str 生成包含随机盐与参数的 $argon2id$ 串, 输出可存入 VARCHAR(255)
+// 纯函数 + 无共享静态缓冲, 线程安全, 适合服务端线程池并发调用
+inline bool ensureSodium()
+{
+    // C++11 static 局部初始化线程安全; sodium_init() 幂等, 多次/并发调用安全
+    static const bool ok = (sodium_init() >= 0);
+    return ok;
+}
+
+// 生成密码哈希 (Argon2id, 交互式安全等级: 登录延迟目标 <1s)
 inline std::string hashPassword(const std::string &password)
 {
-    unsigned char hash[SHA256_DIGEST_LENGTH];
-    SHA256(reinterpret_cast<const unsigned char *>(password.c_str()),
-           password.size(), hash);
-    std::stringstream ss;
-    for (int i = 0; i < SHA256_DIGEST_LENGTH; i++)
-        ss << std::hex << std::setw(2) << std::setfill('0') << (int)hash[i];
-    return ss.str();
+    if (!ensureSodium()) return "";
+    char out[crypto_pwhash_STRBYTES] = { 0 };   // 128 字节, 含存储 str 与 NUL
+    if (crypto_pwhash_str(out, password.data(), password.size(),
+                          crypto_pwhash_OPSLIMIT_INTERACTIVE,
+                          crypto_pwhash_MEMLIMIT_INTERACTIVE) != 0)
+        return "";
+    return std::string(out);
+}
+
+// 校验密码与存储哈希是否匹配
+inline bool verifyPassword(const std::string &password, const std::string &storedHash)
+{
+    if (!ensureSodium()) return false;
+    return crypto_pwhash_str_verify(storedHash.c_str(), password.data(), password.size()) == 0;
 }
 
 #endif

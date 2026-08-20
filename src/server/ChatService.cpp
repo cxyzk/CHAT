@@ -103,7 +103,7 @@ void ChatService::login(const TcpConnectionPtr &conn, json &js, Timestamp time)
 
     auto userOpt = userDao_.query(id);
 
-    if (userOpt && userOpt->getPassword() == hashPassword(password))
+    if (userOpt && verifyPassword(password, userOpt->getPassword()))
     {
         if (userOpt->getState() == "online")
         {
