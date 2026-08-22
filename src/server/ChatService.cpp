@@ -125,15 +125,22 @@ void ChatService::login(const TcpConnectionPtr &conn, json &js, Timestamp time)
         }
         else
         {
+            // 原子抢登录权 (state offline→online, DB 行锁防双登录); 抢不到说明已被他人登录
+            if (!userDao_.tryLoginOnline(id))
+            {
+                json response;
+                response["msgid"] = LOGIN_MSG_ACK;
+                response["errno"] = 2;
+                response["errmsg"] = "该用户已经登录 请重新输入账号";
+                sendMsg(conn, response.dump());
+                return;
+            }
+
             // 登录成功，记录用户的连接信息
             {
                 lock_guard<mutex> lock(connMutex_);
                 userConnMap_[id] = conn;
             }
-
-            // 更新用户状态为在线
-            userOpt->setState("online");
-            userDao_.updateState(*userOpt);
 
             // 同步在线状态到 Redis (TTL 90s, 心跳每30s续期)
             string key = "user_state:" + to_string(id);

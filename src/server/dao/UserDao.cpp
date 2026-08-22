@@ -49,8 +49,21 @@ bool UserDao::updateState(const User &user)
     auto conn = ConnectionPool::getConnectionPool().getConnection();
     if (!conn) return false;
 
+    // 无条件更新状态: 登出/踢下线场景需要能把 online 改回 offline, 不能带状态条件
     string sql = "update user set state=? where id=?";
     return conn->updateStmt(sql, {user.getState(), to_string(user.getId())});
+}
+
+// 原子抢登录权: WHERE state='offline' + DB 行锁保证"查+改"原子, 防双登录竞态
+bool UserDao::tryLoginOnline(int id)
+{
+    auto conn = ConnectionPool::getConnectionPool().getConnection();
+    if (!conn) return false;
+
+    string sql = "update user set state='online' where id=? and state='offline'";
+    if (!conn->updateStmt(sql, {to_string(id)})) return false;   // SQL 执行失败
+    // updateStmt 只表示执行成功; 是否真正改到行要看影响行数 (=1 抢到, =0 已被登录)
+    return mysql_affected_rows(conn->getConnection()) == 1;
 }
 
 bool UserDao::resetState()
