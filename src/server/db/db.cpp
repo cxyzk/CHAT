@@ -40,7 +40,7 @@ bool MySQL::connect(const string &ip,
     }
     else
     {
-        LOG_INFO << "connect mysql fail!";
+        LOG_ERROR << "connect mysql fail: " << mysql_error(_conn);
     }
 
     return p;

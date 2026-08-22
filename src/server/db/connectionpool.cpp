@@ -194,11 +194,15 @@ void ConnectionPool::produceConnectionTask()
             ++currentSize_;
             lock.unlock();
             cv.notify_one();
+            // 锁外打日志; 补连频繁出现说明并发需求接近队列水位
+            LOG_INFO << "ConnectionPool 补充连接成功, 当前连接数 " << currentSize_.load();
         }
         else
         {
             delete conn;
             // DB 不可用时避免忙循环空转: 退避 500ms 再重试
+            // (具体失败原因见 MySQL::connect 的 LOG_ERROR)
+            LOG_WARN << "ConnectionPool 生产者建连失败, 500ms 后重试";
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
         }
     }

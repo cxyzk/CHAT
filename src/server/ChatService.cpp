@@ -54,7 +54,11 @@ ChatService::ChatService()
         json configJs;
         if (ifs.is_open())
         {
-            try { ifs >> configJs; } catch (...) {}
+            try { ifs >> configJs; }
+            catch (const std::exception& e)
+            {
+                LOG_WARN << "config.json 解析失败, Redis 配置使用默认值: " << e.what();
+            }
         }
 
         // 配置按 redis 分组读取
@@ -67,7 +71,12 @@ ChatService::ChatService()
             redisClient_.setSubCallback([this](const string &channel, const string &message) {
                 // Redis 订阅回调 (子线程)
                 json js;
-                try { js = json::parse(message); } catch (...) { return; }
+                try { js = json::parse(message); }
+                catch (const std::exception& e)
+                {
+                    LOG_WARN << "Redis 订阅消息解析失败: " << e.what();
+                    return;
+                }
                 string type = js["type"].get<string>();
                 if (type == "chat")
                 {
@@ -177,14 +186,22 @@ void ChatService::login(const TcpConnectionPtr &conn, json &js, Timestamp time)
                     }
                     response["unreadmsgs"] = unreadArr;
                 }
-            } catch (...) {}
+            }
+            catch (const std::exception& e)
+            {
+                LOG_WARN << "查询未读消息失败(已忽略): " << e.what();
+            }
 
             // 查询待处理的好友申请数量
             try {
                 int frCount = friendRequestDao_.queryPendingCount(id);
                 if (frCount > 0)
                     response["friendrequests"] = frCount;
-            } catch (...) {}
+            }
+            catch (const std::exception& e)
+            {
+                LOG_WARN << "查询好友申请数失败(已忽略): " << e.what();
+            }
 
             string resp = response.dump();
             sendMsg(conn, resp);
