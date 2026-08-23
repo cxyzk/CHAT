@@ -84,7 +84,8 @@ ChatService::ChatService()
                 }
                 else if (type == "group_chat")
                 {
-                    crossServerGroupChat(js["original"]);
+                    // 传整包: 内部需要 original(用户消息) 和 src(来源服务器防自收)
+                    crossServerGroupChat(js);
                 }
             });
             redisClient_.subscribe("chat_msg");
@@ -475,7 +476,8 @@ void ChatService::groupChat(const TcpConnectionPtr &conn, json &js, Timestamp ti
     // 查询指定组的其他成员id
     vector<int> useridVec = groupDao_.queryGroupUsers(userid, groupid);
 
-    // 先收集本地在线用户 (持锁查找, 锁外发送)
+    // ① 本地在线成员: 一次持锁同时收集连接与 id 集合, 锁外发送
+    unordered_set<int> localIds;
     vector<TcpConnectionPtr> localConns;
     {
         lock_guard<mutex> lock(connMutex_);
@@ -484,44 +486,42 @@ void ChatService::groupChat(const TcpConnectionPtr &conn, json &js, Timestamp ti
             auto it = userConnMap_.find(id);
             if (it != userConnMap_.end())
             {
+                localIds.insert(id);
                 localConns.push_back(it->second);
             }
         }
     }
-
-    // 锁外发送本地消息
     string dump = js.dump();
     for (auto &c : localConns)
     {
         c->send(dump + "\r\n");
     }
 
-    // 处理非本地用户: Redis 转发或存离线
-    unordered_set<int> localIds;
-    {
-        lock_guard<mutex> lock(connMutex_);
-        for (auto id : useridVec)
-        {
-            if (userConnMap_.count(id)) localIds.insert(id);
-        }
-    }
+    // ②③ 非本地成员: 离线成员直接写离线库; 跨服在线成员只置标志
+    // publish 是广播, 一次即可覆盖所有跨服服务器, 不能按成员逐个发
+    bool needForward = false;
     for (auto id : useridVec)
     {
         if (localIds.count(id)) continue;
-        string key = "user_server:" + to_string(id);
-        string server = redisClient_.get(key);
+        string server = redisClient_.get("user_server:" + to_string(id));
         if (!server.empty())
         {
-            json redisMsg;
-            redisMsg["type"] = "group_chat";
-            redisMsg["original"] = js;
-            redisClient_.publish("chat_msg", redisMsg.dump());
+            needForward = true;
         }
         else
         {
-            offlineMsgDao_.insert(id, userid, js.dump());
+            offlineMsgDao_.insert(id, userid, dump);
             unreadMsgDao_.insertOrUpdate(id, groupid, "group");
         }
+    }
+    if (needForward)
+    {
+        json redisMsg;
+        redisMsg["type"] = "group_chat";
+        redisMsg["original"] = js;
+        // 标注来源服务器, 接收端据此跳过自己发出的广播, 防止本地成员收到重复消息
+        redisMsg["src"] = redisClient_.getServerId();
+        redisClient_.publish("chat_msg", redisMsg.dump());
     }
 }
 
@@ -565,17 +565,36 @@ void ChatService::crossServerChat(json &js)
 // 跨服群聊天 (Redis 订阅回调调用)
 void ChatService::crossServerGroupChat(json &js)
 {
-    int groupid = js["groupid"].get<int>();
-    int userid = js["id"].get<int>();
-    vector<int> useridVec = groupDao_.queryGroupUsers(userid, groupid);
-    lock_guard<mutex> lock(connMutex_);
-    for (auto id : useridVec)
+    // 跳过自己服务器发出的广播, 否则本地在线成员会收到重复消息
+    // (发送方的 groupChat 已直接投递过本地成员, 自收重发即成重复)
+    if (js.value("src", "") == redisClient_.getServerId())
     {
-        auto it = userConnMap_.find(id);
-        if (it != userConnMap_.end())
+        return;
+    }
+
+    // 恢复原始用户消息 (去掉 type/src 等服务器内部字段)
+    json &original = js["original"];
+    int groupid = original["groupid"].get<int>();
+    int userid = original["id"].get<int>();
+    vector<int> useridVec = groupDao_.queryGroupUsers(userid, groupid);
+
+    // 本机在线成员: 锁内收集, 锁外发送
+    vector<TcpConnectionPtr> localConns;
+    {
+        lock_guard<mutex> lock(connMutex_);
+        for (auto id : useridVec)
         {
-            it->second->send(js.dump() + "\r\n");
+            auto it = userConnMap_.find(id);
+            if (it != userConnMap_.end())
+            {
+                localConns.push_back(it->second);
+            }
         }
+    }
+    string dump = original.dump();
+    for (auto &c : localConns)
+    {
+        c->send(dump + "\r\n");
     }
 }
 
