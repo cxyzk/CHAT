@@ -26,7 +26,6 @@
 #include <unistd.h>
 #include <cstring>
 #include <errno.h>
-#include <fcntl.h>
 #include <poll.h>
 
 using namespace std;
@@ -44,6 +43,7 @@ struct TestConfig
     int msgsPerConn = 50;
     int baseId = 10000;
     string password = "stress123";
+    int loginThreads = 20;   // 登录阶段并发线程数; 设为 1 可测串行登录延迟(排除排队)
 };
 
 static atomic<bool> g_stop{false};
@@ -101,13 +101,6 @@ static bool readJson(int fd, json &js, int timeoutMs = 5000)
     try { js = json::parse(line); }
     catch (...) { return false; }
     return true;
-}
-
-// 设置非阻塞
-static void setNonBlocking(int fd)
-{
-    int flags = fcntl(fd, F_GETFL, 0);
-    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
 
 // ==================== 压测主类 ====================
@@ -195,6 +188,7 @@ private:
                 regOk++;
                 userIds_.push_back(resp["id"].get<int>());
             }
+            // 单个用户注册失败不阻断整体: 继续注册其余用户
         }
 
         close(fd);
@@ -206,8 +200,10 @@ private:
 
         if (userIds_.empty())
         {
-            cout << "  用户可能已存在, 请清理旧数据:" << endl;
-            cout << "  DELETE FROM user WHERE name LIKE 'stress_%';" << endl;
+            cout << "  所有注册均失败, 可能原因:" << endl;
+            cout << "  1) 同名用户已存在但密码不同 → 删除旧压测数据:" << endl;
+            cout << "     DELETE FROM user WHERE name LIKE 'stress_%';" << endl;
+            cout << "  2) 服务器/数据库未启动" << endl;
             return false;
         }
         return true;
@@ -259,8 +255,8 @@ private:
         loginFail_.store(0);
         loginLatencies_.clear();
 
-        // 多线程并发登录
-        int nThreads = min(n, 20);
+        // 多线程并发登录 (并发数可配置; loginThreads=1 测串行, 排除排队干扰)
+        int nThreads = min(n, cfg_.loginThreads);
         int perThread = n / nThreads;
         int remainder = n % nThreads;
 
@@ -310,6 +306,19 @@ private:
                     else
                     {
                         loginFail_.fetch_add(1, memory_order_relaxed);
+                        // 环境提示 (多线程下只提示一次): errno=2 表示用户仍在线, 登录权被抢
+                        if (resp["msgid"].get<int>() == LOGIN_MSG_ACK &&
+                            resp.value("errno", -1) == 2)
+                        {
+                            static atomic<bool> warned{false};
+                            bool expect = false;
+                            if (warned.compare_exchange_strong(expect, true))
+                            {
+                                cout << "\n  [!] 用户仍处于在线状态, 登录被拒 (errno=2):" << endl;
+                                cout << "      重启 ChatServer (启动时自动重置 state) 或执行:" << endl;
+                                cout << "      UPDATE user SET state='offline' WHERE name LIKE 'stress_%';" << endl;
+                            }
+                        }
                     }
                 }
             });
@@ -457,6 +466,7 @@ private:
         cout << "  服务器:   " << cfg_.ip << ":" << cfg_.port << endl;
         cout << "  连接数:   " << cfg_.conns << endl;
         cout << "  每连接:   " << cfg_.msgsPerConn << " 条消息" << endl;
+        cout << "  登录并发: " << cfg_.loginThreads << endl;
         cout << "────────────────────────────────────────" << endl;
     }
 
@@ -538,6 +548,13 @@ int main(int argc, char **argv)
     if (argc >= 3) cfg.port = atoi(argv[2]);
     if (argc >= 4) cfg.conns = atoi(argv[3]);
     if (argc >= 5) cfg.msgsPerConn = atoi(argv[4]);
+    if (argc >= 6) cfg.loginThreads = atoi(argv[5]);
+
+    if (cfg.loginThreads <= 0 || cfg.loginThreads > 100)
+    {
+        cerr << "登录并发数范围: 1 ~ 100 (设为 1 测串行登录延迟)" << endl;
+        return 1;
+    }
 
     if (cfg.conns <= 0 || cfg.conns > 10000)
     {
